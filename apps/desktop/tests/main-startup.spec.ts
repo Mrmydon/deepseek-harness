@@ -3282,6 +3282,50 @@ describe('desktop main startup', () => {
     await harness.quitCompleted.promise
   })
 
+  it('keeps the original error when crash diagnostics cannot be collected', async () => {
+    await import('../src/main.ts')
+    await harness.preparing.promise
+    vi.spyOn(harness.app, 'isHardwareAccelerationEnabled').mockImplementation(() => { throw new Error('diagnostics: hardware acceleration') })
+    vi.spyOn(harness.app, 'getGPUFeatureStatus').mockImplementation(() => { throw new Error('diagnostics: GPU feature status') })
+    vi.spyOn(harness.app, 'getAppMetrics').mockImplementation(() => { throw new Error('diagnostics: process metrics') })
+    vi.spyOn(harness.app.commandLine, 'hasSwitch').mockImplementation(() => { throw new Error('diagnostics: graphics switches') })
+    const window = harness.windows[0]!
+    window.webContents.emit('preload-error', {}, 'preload-app.cjs', new Error('original preload failure'))
+    await harness.dialogShown.promise
+    expect(harness.dialog.showMessageBox).toHaveBeenCalledOnce()
+    const options = harness.dialog.showMessageBox.mock.calls[0]![0] as MessageBoxOptions
+    expect(options.detail).toContain('original preload failure')
+    expect(options.detail).not.toContain('diagnostics:')
+    const [, report] = vi.mocked(writeCrashReport).mock.calls[0]!
+    expect((report.error as Error).message).toBe('original preload failure')
+    expect(report.diagnostics).toMatchObject({
+      graphics: { featureStatus: {}, devices: [], switches: [] },
+      processes: [],
+      childProcessExits: [],
+      previousReports: [],
+    })
+    expect(report.diagnostics?.graphics).not.toHaveProperty('hardwareAcceleration')
+  })
+
+  it('keeps the original error when the crash report cannot be prepared', async () => {
+    await import('../src/main.ts')
+    await harness.preparing.promise
+    const originalGetPath = harness.app.getPath.getMockImplementation()!
+    harness.app.getPath.mockImplementation((name: string) => {
+      if (name === 'logs') throw new Error('diagnostics: logs directory unavailable')
+      return originalGetPath(name)
+    })
+    const window = harness.windows[0]!
+    window.webContents.emit('preload-error', {}, 'preload-app.cjs', new Error('original preload failure'))
+    await harness.dialogShown.promise
+    expect(harness.dialog.showMessageBox).toHaveBeenCalledOnce()
+    const options = harness.dialog.showMessageBox.mock.calls[0]![0] as MessageBoxOptions
+    expect(options.detail).toContain('original preload failure')
+    expect(options.detail).not.toContain('diagnostics:')
+    expect(writeCrashReport).not.toHaveBeenCalled()
+    expect(harness.app.exit).not.toHaveBeenCalled()
+  })
+
   it.each([{ rejectCleanup: false, stuck: false }, { rejectCleanup: true, stuck: false },
     { rejectCleanup: true, stuck: true }])('waits for the diagnostic Worker (policy rejects=$rejectCleanup, stuck=$stuck)', async ({ rejectCleanup, stuck }) => {
     harness.embeddedPolicy = { origin: 'https://policy.example.com', authentication: 'feishu-test',

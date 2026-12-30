@@ -193,12 +193,23 @@ async function waitForOperationReports(): Promise<void> {
  * error. Every read is isolated so a diagnostics failure cannot mask the real one.
  */
 function captureCrashDiagnostics(directory: string, time: Date, source: CrashReportSource): CrashDiagnostics {
-  return {
-    ...(source === 'renderer' && lastRendererExit !== undefined ? { rendererExit: lastRendererExit } : {}),
-    graphics: captureGraphics(),
-    processes: captureProcessMetrics(),
-    childProcessExits: crashDiagnostics.childProcessExits(),
-    previousReports: previousCrashReports(directory, time),
+  try {
+    return {
+      ...(source === 'renderer' && lastRendererExit !== undefined ? { rendererExit: lastRendererExit } : {}),
+      graphics: captureGraphics(),
+      processes: captureProcessMetrics(),
+      childProcessExits: crashDiagnostics.childProcessExits(),
+      previousReports: previousCrashReports(directory, time),
+    }
+  } catch (error) {
+    // Diagnostics are aids: a failure while collecting them must never replace the error being reported.
+    console.warn('dsh desktop: crash diagnostics unavailable for crash reports', error)
+    return {
+      ...(source === 'renderer' && lastRendererExit !== undefined ? { rendererExit: lastRendererExit } : {}),
+      processes: [],
+      childProcessExits: [],
+      previousReports: [],
+    }
   }
 }
 
@@ -223,7 +234,8 @@ function readHardwareAcceleration(): boolean | undefined {
 
 function readGpuFeatureStatus(): Readonly<Record<string, string>> {
   try {
-    return app.getGPUFeatureStatus()
+    const status: unknown = app.getGPUFeatureStatus()
+    return status !== null && typeof status === 'object' ? status as Record<string, string> : {}
   } catch (error) {
     console.warn('dsh desktop: GPU feature status unavailable for crash reports', error)
     return {}
@@ -243,7 +255,9 @@ function readGraphicsSwitches(): CrashGraphicsSwitch[] {
 
 function captureProcessMetrics(): CrashProcessMetric[] {
   try {
-    return app.getAppMetrics().map((metric) => {
+    const metrics = app.getAppMetrics()
+    if (!Array.isArray(metrics)) return []
+    return metrics.map((metric) => {
       const memory = metric.memory
       return {
         pid: metric.pid,
@@ -262,34 +276,40 @@ function captureProcessMetrics(): CrashProcessMetric[] {
 }
 
 function persistCrashReport(error: unknown, source: CrashReportSource): Promise<string | undefined> {
-  const directory = app.getPath('logs')
-  const time = new Date()
-  const diagnostics = captureCrashDiagnostics(directory, time, source)
-  const report = writeCrashReport(directory, {
-    operationHistoryPlanned: !shuttingDown && !operationReportsStopping,
-    source,
-    phase: backendReady ? 'running' : 'startup',
-    error,
-    ...(error instanceof DesktopHostFatalError && error.diagnostic !== undefined ? { hostDiagnostic: error.diagnostic } : {}),
-    rendererConsole: rendererConsole.snapshot(),
-    diagnostics,
-    app: {
-      name: app.name, version: app.getVersion(), platform: process.platform, arch: process.arch,
-      electron: process.versions.electron, node: process.versions.node, locale: currentDesktopLocale().id,
-    },
-    time,
-  })
-  void report.then((path) => {
-    if (path !== undefined && operationReportJob === undefined && !shuttingDown && !operationReportsStopping) {
-      operationReportAbort = new AbortController()
-      operationReportJob = runOperationReportJob({ reportPath: path, directory: join(app.getPath('userData'), 'plugin-operations'),
-        limits: { bytes: 64 * 1024, recordBytes: 4096, records: 100, outputBytes: 64 * 1024 },
-        journal: operationJournal?.status() ?? null,
-      }, { timeoutMs: 500, cancellationGraceMs: 100 }, operationReportAbort.signal)
-      void operationReportJob.finally(() => { operationReportJob = undefined; operationReportAbort = undefined })
-    }
-  }).catch((_error: unknown) => { /* Basic persistence failure is owned by fatal recovery. */ })
-  return report
+  try {
+    const directory = app.getPath('logs')
+    const time = new Date()
+    const diagnostics = captureCrashDiagnostics(directory, time, source)
+    const report = writeCrashReport(directory, {
+      operationHistoryPlanned: !shuttingDown && !operationReportsStopping,
+      source,
+      phase: backendReady ? 'running' : 'startup',
+      error,
+      ...(error instanceof DesktopHostFatalError && error.diagnostic !== undefined ? { hostDiagnostic: error.diagnostic } : {}),
+      rendererConsole: rendererConsole.snapshot(),
+      diagnostics,
+      app: {
+        name: app.name, version: app.getVersion(), platform: process.platform, arch: process.arch,
+        electron: process.versions.electron, node: process.versions.node, locale: currentDesktopLocale().id,
+      },
+      time,
+    })
+    void report.then((path) => {
+      if (path !== undefined && operationReportJob === undefined && !shuttingDown && !operationReportsStopping) {
+        operationReportAbort = new AbortController()
+        operationReportJob = runOperationReportJob({ reportPath: path, directory: join(app.getPath('userData'), 'plugin-operations'),
+          limits: { bytes: 64 * 1024, recordBytes: 4096, records: 100, outputBytes: 64 * 1024 },
+          journal: operationJournal?.status() ?? null,
+        }, { timeoutMs: 500, cancellationGraceMs: 100 }, operationReportAbort.signal)
+        void operationReportJob.finally(() => { operationReportJob = undefined; operationReportAbort = undefined })
+      }
+    }).catch((_error: unknown) => { /* Basic persistence failure is owned by fatal recovery. */ })
+    return report
+  } catch (failure) {
+    // Building the report is an aid too: never let it replace the error that triggered recovery.
+    console.error('dsh desktop: crash report could not be prepared', failure)
+    return Promise.resolve(undefined)
+  }
 }
 
 function reportFatal(error: unknown, source: CrashReportSource): void {

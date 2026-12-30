@@ -166,7 +166,7 @@ export function renderCrashReport(input: CrashReportInput): string {
     boundedErrorSection(input.error),
     '',
     ...(input.hostDiagnostic === undefined ? [] : ['--- host diagnostic (as reported by the Host process) ---', input.hostDiagnostic, '']),
-    ...(input.diagnostics === undefined ? [] : ['--- diagnostics ---', renderCrashDiagnostics(input.diagnostics), '']),
+    ...(input.diagnostics === undefined ? [] : ['--- diagnostics ---', renderDiagnosticsSection(input.diagnostics), '']),
     '--- renderer console (error level, oldest first) ---',
     consoleSection,
     ...(input.operationHistoryPlanned === true ? ['', '--- auxiliary diagnostics ---',
@@ -181,6 +181,15 @@ function boundedErrorSection(error: unknown): string {
   return rendered.length <= ERROR_SECTION_MAX_CHARS
     ? rendered
     : `${rendered.slice(0, ERROR_SECTION_MAX_CHARS)}\n… (error section cut at ${String(ERROR_SECTION_MAX_CHARS)} characters)`
+}
+
+function renderDiagnosticsSection(diagnostics: CrashDiagnostics): string {
+  try {
+    return renderCrashDiagnostics(diagnostics)
+  } catch (error) {
+    console.error('dsh desktop: crash diagnostics could not be rendered', error)
+    return '(the captured diagnostics could not be rendered; the error above is the original failure)'
+  }
 }
 
 /**

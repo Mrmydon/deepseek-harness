@@ -140,6 +140,25 @@ it('omits the diagnostics section when no diagnostics were captured', () => {
   expect(renderCrashReport(input())).not.toContain('--- diagnostics ---')
 })
 
+it('keeps the original error when the captured diagnostics cannot be rendered', () => {
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const unreadable = new Proxy({ gpu_compositing: 'enabled' }, {
+    ownKeys() { throw new Error('diagnostics: feature status unreadable') },
+  }) as Readonly<Record<string, string>>
+  const text = renderCrashReport(input({
+    diagnostics: {
+      graphics: { featureStatus: unreadable, devices: [], switches: [] },
+      processes: [], childProcessExits: [], previousReports: [],
+    },
+  }))
+  expect(text).toContain('--- error ---')
+  expect(text).toContain('ENOENT')
+  expect(text).toContain('--- diagnostics ---')
+  expect(text).toContain('could not be rendered')
+  expect(text).toContain('--- renderer console (error level, oldest first) ---')
+  expect(logged).toHaveBeenCalled()
+})
+
 it('lists earlier crash reports from the logs directory, newest first, and skips the report being written and later ones', async () => {
   const root = await scratch()
   const times = ['2026-09-22T09:00:00.000Z', '2026-09-22T10:29:59.999Z', '2026-09-22T10:30:00.123Z', '2026-09-22T10:30:01.000Z']

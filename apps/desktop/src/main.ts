@@ -53,6 +53,7 @@ import {
   CrashDiagnosticLog, describeExitCode, GRAPHICS_SWITCH_NAMES, gpuDevicesOf,
   type CrashDiagnostics, type CrashGraphics, type CrashGraphicsSwitch, type CrashProcessMetric, type CrashRendererExit,
 } from './crash-diagnostics.ts'
+import { installGlobalErrorHandlers } from './global-error-handlers.ts'
 import { OperationJournal } from './operation-journal.ts'
 import { runOperationReportJob, type OperationReportJobResult } from './operation-report-job.ts'
 import { openWelcomeWindow } from './welcome-window.ts'
@@ -535,6 +536,9 @@ function createWindow(preload: string, show = false, primary = false): BrowserWi
 }
 
 async function main(): Promise<void> {
+  // Errors raised while the main process runs must reach the same crash report and recovery dialog
+  // as a failed startup. Claude Code registers the same two process-level safety nets at startup.
+  installGlobalErrorHandlers({ reportFatal })
   const manifest: unknown = JSON.parse(await readFile(join(app.getAppPath(), 'package.json'), 'utf8'))
   const defaultChannel = typeof manifest === 'object' && manifest !== null
     && 'dshDesktopUpdateChannel' in manifest && manifest.dshDesktopUpdateChannel === 'develop' ? 'develop' : 'stable'

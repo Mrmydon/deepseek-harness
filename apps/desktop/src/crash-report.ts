@@ -6,6 +6,7 @@
  * and the renderer's recent error-level console output.
  */
 
+import { readdirSync } from 'node:fs'
 import { mkdir, readdir, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { inspect } from 'node:util'
@@ -113,12 +114,13 @@ const CRASH_REPORT_STAMP = /^crash-(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(
  * @param directory - the application logs directory.
  * @param before - the failure time of the report being written.
  * @param limit - how many names to return.
- * @returns matching file names, newest first.
+ * @returns matching file names, newest first. Listing is synchronous so a fatal
+ * report never has to wait for the filesystem before it can be written.
  */
-export async function previousCrashReports(directory: string, before: Date, limit = PREVIOUS_CRASH_REPORTS_LISTED): Promise<string[]> {
+export function previousCrashReports(directory: string, before: Date, limit = PREVIOUS_CRASH_REPORTS_LISTED): string[] {
   let names: string[]
   try {
-    names = await readdir(directory)
+    names = readdirSync(directory)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
     console.error('dsh desktop: crash report directory could not be listed', directory, error)

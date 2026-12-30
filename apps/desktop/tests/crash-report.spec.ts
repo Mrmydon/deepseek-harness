@@ -146,7 +146,7 @@ it('lists earlier crash reports from the logs directory, newest first, and skips
   for (const time of times) await writeFile(join(root, crashReportFileName(new Date(time), 'renderer')), '')
   await writeFile(join(root, 'crash-notes.log'), '')
   await writeFile(join(root, 'update-journal.jsonl'), '')
-  expect(await previousCrashReports(root, new Date('2026-09-22T10:30:00.123Z'))).toEqual([
+  expect(previousCrashReports(root, new Date('2026-09-22T10:30:00.123Z'))).toEqual([
     crashReportFileName(new Date('2026-09-22T10:29:59.999Z'), 'renderer'),
     crashReportFileName(new Date('2026-09-22T09:00:00.000Z'), 'renderer'),
   ])
@@ -157,7 +157,7 @@ it('caps the number of earlier crash reports listed', async () => {
   for (let index = 0; index < 8; index += 1) {
     await writeFile(join(root, crashReportFileName(new Date(Date.UTC(2026, 11, 30, 15, 0, index)), 'main')), '')
   }
-  const names = await previousCrashReports(root, new Date(Date.UTC(2026, 11, 30, 16, 0, 0)), 3)
+  const names = previousCrashReports(root, new Date(Date.UTC(2026, 11, 30, 16, 0, 0)), 3)
   expect(names).toEqual([
     crashReportFileName(new Date(Date.UTC(2026, 11, 30, 15, 0, 7)), 'main'),
     crashReportFileName(new Date(Date.UTC(2026, 11, 30, 15, 0, 6)), 'main'),
@@ -166,5 +166,5 @@ it('caps the number of earlier crash reports listed', async () => {
 })
 
 it('treats a missing logs directory as no earlier crash reports', async () => {
-  expect(await previousCrashReports(join(await scratch(), 'absent'), new Date())).toEqual([])
+  expect(previousCrashReports(join(await scratch(), 'absent'), new Date())).toEqual([])
 })

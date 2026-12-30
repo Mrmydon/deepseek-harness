@@ -192,13 +192,13 @@ async function waitForOperationReports(): Promise<void> {
  * Facts about the environment at the moment of failure, recorded alongside the
  * error. Every read is isolated so a diagnostics failure cannot mask the real one.
  */
-async function captureCrashDiagnostics(directory: string, time: Date, source: CrashReportSource): Promise<CrashDiagnostics> {
+function captureCrashDiagnostics(directory: string, time: Date, source: CrashReportSource): CrashDiagnostics {
   return {
     ...(source === 'renderer' && lastRendererExit !== undefined ? { rendererExit: lastRendererExit } : {}),
     graphics: captureGraphics(),
     processes: captureProcessMetrics(),
     childProcessExits: crashDiagnostics.childProcessExits(),
-    previousReports: await previousCrashReports(directory, time),
+    previousReports: previousCrashReports(directory, time),
   }
 }
 
@@ -261,10 +261,10 @@ function captureProcessMetrics(): CrashProcessMetric[] {
   }
 }
 
-async function persistCrashReport(error: unknown, source: CrashReportSource): Promise<string | undefined> {
+function persistCrashReport(error: unknown, source: CrashReportSource): Promise<string | undefined> {
   const directory = app.getPath('logs')
   const time = new Date()
-  const diagnostics = await captureCrashDiagnostics(directory, time, source)
+  const diagnostics = captureCrashDiagnostics(directory, time, source)
   const report = writeCrashReport(directory, {
     operationHistoryPlanned: !shuttingDown && !operationReportsStopping,
     source,

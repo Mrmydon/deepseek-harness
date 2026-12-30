@@ -48,7 +48,11 @@ import { prepareDesktopUpdateWindow } from './update-window.ts'
 import { DesktopCommandManager } from './command-management.ts'
 import { serveWebDocument, forwardWebRequest, removeLegacyHostCookies } from './web-document.ts'
 import { CREDENTIALS_RESET_ARGUMENT, DesktopFatalRecovery, relaunchArguments } from './fatal-recovery.ts'
-import { pruneCrashReports, RendererConsoleTail, writeCrashReport, type CrashReportSource } from './crash-report.ts'
+import { previousCrashReports, pruneCrashReports, RendererConsoleTail, writeCrashReport, type CrashReportSource } from './crash-report.ts'
+import {
+  CrashDiagnosticLog, describeExitCode, GRAPHICS_SWITCH_NAMES, gpuDevicesOf,
+  type CrashDiagnostics, type CrashGraphics, type CrashGraphicsSwitch, type CrashProcessMetric, type CrashRendererExit,
+} from './crash-diagnostics.ts'
 import { OperationJournal } from './operation-journal.ts'
 import { runOperationReportJob, type OperationReportJobResult } from './operation-report-job.ts'
 import { openWelcomeWindow } from './welcome-window.ts'
@@ -102,10 +106,23 @@ let windowsLanguage: string | undefined = readDesktopLocaleCache(app.getPath('us
 let backendReady = false
 /** Error-level console output of the primary window, attached to crash reports. */
 const rendererConsole = new RendererConsoleTail()
+/** Subprocess exits and GPU facts gathered for the next crash report. */
+const crashDiagnostics = new CrashDiagnosticLog()
+/** The `render-process-gone` detail behind a renderer-source report, when there was one. */
+let lastRendererExit: CrashRendererExit | undefined
 
 // Platform-conventional logs directory (macOS ~/Library/Logs/<name>, otherwise under userData);
 // set before ready so the first fatal report already resolves under it.
 app.setAppLogsPath()
+
+// The GPU device and driver identity only becomes available once the app is
+// ready; read it once so a crash report never waits on a GPU-info query.
+void app.whenReady().then(() => {
+  if (typeof app.getGPUInfo !== 'function') return
+  void Promise.resolve().then(() => app.getGPUInfo('basic'))
+    .then((info: unknown) => { crashDiagnostics.rememberGpuDevices(gpuDevicesOf(info)) })
+    .catch((error: unknown) => { console.warn('dsh desktop: GPU info unavailable for crash reports', error) })
+})
 
 if (process.platform === 'linux' && app.isPackaged) {
   app.on('browser-window-created', (_event, window) => {
@@ -171,8 +188,83 @@ async function waitForOperationReports(): Promise<void> {
   } finally { clearTimeout(timer) }
 }
 
-function persistCrashReport(error: unknown, source: CrashReportSource): Promise<string | undefined> {
+/**
+ * Facts about the environment at the moment of failure, recorded alongside the
+ * error. Every read is isolated so a diagnostics failure cannot mask the real one.
+ */
+async function captureCrashDiagnostics(directory: string, time: Date, source: CrashReportSource): Promise<CrashDiagnostics> {
+  return {
+    ...(source === 'renderer' && lastRendererExit !== undefined ? { rendererExit: lastRendererExit } : {}),
+    graphics: captureGraphics(),
+    processes: captureProcessMetrics(),
+    childProcessExits: crashDiagnostics.childProcessExits(),
+    previousReports: await previousCrashReports(directory, time),
+  }
+}
+
+function captureGraphics(): CrashGraphics {
+  const hardwareAcceleration = readHardwareAcceleration()
+  return {
+    ...(hardwareAcceleration === undefined ? {} : { hardwareAcceleration }),
+    featureStatus: readGpuFeatureStatus(),
+    devices: crashDiagnostics.gpuDevices(),
+    switches: readGraphicsSwitches(),
+  }
+}
+
+function readHardwareAcceleration(): boolean | undefined {
+  try {
+    return app.isHardwareAccelerationEnabled()
+  } catch (error) {
+    console.warn('dsh desktop: hardware acceleration state unavailable for crash reports', error)
+    return undefined
+  }
+}
+
+function readGpuFeatureStatus(): Readonly<Record<string, string>> {
+  try {
+    return app.getGPUFeatureStatus()
+  } catch (error) {
+    console.warn('dsh desktop: GPU feature status unavailable for crash reports', error)
+    return {}
+  }
+}
+
+function readGraphicsSwitches(): CrashGraphicsSwitch[] {
+  try {
+    return GRAPHICS_SWITCH_NAMES
+      .filter(name => app.commandLine.hasSwitch(name))
+      .map(name => ({ name, value: app.commandLine.getSwitchValue(name) }))
+  } catch (error) {
+    console.warn('dsh desktop: graphics switches unavailable for crash reports', error)
+    return []
+  }
+}
+
+function captureProcessMetrics(): CrashProcessMetric[] {
+  try {
+    return app.getAppMetrics().map((metric) => {
+      const memory = metric.memory
+      return {
+        pid: metric.pid,
+        type: metric.type,
+        ...(metric.serviceName === undefined ? {} : { serviceName: metric.serviceName }),
+        ...(metric.name === undefined ? {} : { name: metric.name }),
+        workingSetKiB: memory.workingSetSize,
+        peakWorkingSetKiB: memory.peakWorkingSetSize,
+        ...(memory.privateBytes === undefined ? {} : { privateBytesKiB: memory.privateBytes }),
+      }
+    })
+  } catch (error) {
+    console.warn('dsh desktop: process metrics unavailable for crash reports', error)
+    return []
+  }
+}
+
+async function persistCrashReport(error: unknown, source: CrashReportSource): Promise<string | undefined> {
   const directory = app.getPath('logs')
+  const time = new Date()
+  const diagnostics = await captureCrashDiagnostics(directory, time, source)
   const report = writeCrashReport(directory, {
     operationHistoryPlanned: !shuttingDown && !operationReportsStopping,
     source,
@@ -180,11 +272,12 @@ function persistCrashReport(error: unknown, source: CrashReportSource): Promise<
     error,
     ...(error instanceof DesktopHostFatalError && error.diagnostic !== undefined ? { hostDiagnostic: error.diagnostic } : {}),
     rendererConsole: rendererConsole.snapshot(),
+    diagnostics,
     app: {
       name: app.name, version: app.getVersion(), platform: process.platform, arch: process.arch,
       electron: process.versions.electron, node: process.versions.node, locale: currentDesktopLocale().id,
     },
-    time: new Date(),
+    time,
   })
   void report.then((path) => {
     if (path !== undefined && operationReportJob === undefined && !shuttingDown && !operationReportsStopping) {
@@ -563,6 +656,11 @@ async function main(): Promise<void> {
   }
   const textures = createDesktopSharedTextures(app.getAppPath(), () => mainWindow)
   app.on('child-process-gone', (_event, details) => {
+    crashDiagnostics.recordChildProcessExit({
+      type: details.type, reason: details.reason, exitCode: details.exitCode,
+      ...(details.serviceName === undefined ? {} : { serviceName: details.serviceName }),
+      ...(details.name === undefined ? {} : { name: details.name }),
+    })
     // A new GPU process can composite on another adapter.
     if (details.type === 'GPU') void textures.reset({ gpuProcessGone: true }).catch((error: unknown) => {
       console.error('Shared textures could not reset after GPU exit', error)
@@ -1587,7 +1685,8 @@ async function main(): Promise<void> {
       void textures.reset().catch((error: unknown) => { console.error('Shared texture cleanup failed', error) })
       navigation = undefined
       if (!quitting && !window.isDestroyed() && details.reason !== 'clean-exit') {
-        reportFatal(new Error(`Desktop renderer exited: ${details.reason}`), 'renderer')
+        lastRendererExit = { reason: details.reason, exitCode: details.exitCode }
+        reportFatal(new Error(`Desktop renderer exited: ${details.reason} (exit code ${describeExitCode(details.exitCode)})`), 'renderer')
       }
     })
     return window

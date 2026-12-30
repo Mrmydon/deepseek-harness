@@ -9,6 +9,7 @@
 import { mkdir, readdir, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { inspect } from 'node:util'
+import { renderCrashDiagnostics, type CrashDiagnostics } from './crash-diagnostics.ts'
 
 /** Where a fatal failure surfaced. */
 export type CrashReportSource = 'host' | 'web-boot' | 'renderer' | 'main'
@@ -40,6 +41,8 @@ export interface CrashReportInput {
   readonly rendererConsole: readonly string[]
   readonly app: CrashReportApp
   readonly time: Date
+  /** Facts captured at the failure: renderer exit, graphics state, subprocess exits, earlier reports. */
+  readonly diagnostics?: CrashDiagnostics
 }
 
 /** File name prefix every report shares. */
@@ -97,9 +100,45 @@ export function crashReportFileName(time: Date, source: CrashReportSource): stri
   return `${CRASH_REPORT_PREFIX}${time.toISOString().replaceAll(/[:.]/gu, '-')}-${source}.log`
 }
 
+/** Earlier crash report names listed in a report's diagnostics section. */
+export const PREVIOUS_CRASH_REPORTS_LISTED = 5
+
+/** A report file name with its timestamp captured; matches `crashReportFileName` output. */
+const CRASH_REPORT_STAMP = /^crash-(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z-(?:host|web-boot|renderer|main)\.log$/u
+
+/**
+ * Names of the crash reports already in `directory` that were written before
+ * `before`, newest first. A missing directory has no earlier reports; other
+ * listing failures are reported to `console.error` and treated as none.
+ * @param directory - the application logs directory.
+ * @param before - the failure time of the report being written.
+ * @param limit - how many names to return.
+ * @returns matching file names, newest first.
+ */
+export async function previousCrashReports(directory: string, before: Date, limit = PREVIOUS_CRASH_REPORTS_LISTED): Promise<string[]> {
+  let names: string[]
+  try {
+    names = await readdir(directory)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    console.error('dsh desktop: crash report directory could not be listed', directory, error)
+    return []
+  }
+  const earlier: { name: string; time: number }[] = []
+  for (const name of names) {
+    const match = CRASH_REPORT_STAMP.exec(name)
+    if (match === null) continue
+    const time = Date.parse(`${String(match[1])}T${String(match[2])}:${String(match[3])}:${String(match[4])}.${String(match[5])}Z`)
+    if (Number.isNaN(time) || time >= before.getTime()) continue
+    earlier.push({ name, time })
+  }
+  return earlier.sort((left, right) => right.time - left.time).slice(0, Math.max(0, limit)).map(entry => entry.name)
+}
+
 /**
  * Render one report as plain text: a header of facts, the inspected error,
- * the Host's own diagnostic when it reported one, and the renderer console tail.
+ * the Host's own diagnostic when it reported one, the diagnostics captured at
+ * failure, and the renderer console tail.
  * @param input - the failure and its context.
  * @returns the complete file content.
  */
@@ -125,6 +164,7 @@ export function renderCrashReport(input: CrashReportInput): string {
     boundedErrorSection(input.error),
     '',
     ...(input.hostDiagnostic === undefined ? [] : ['--- host diagnostic (as reported by the Host process) ---', input.hostDiagnostic, '']),
+    ...(input.diagnostics === undefined ? [] : ['--- diagnostics ---', renderCrashDiagnostics(input.diagnostics), '']),
     '--- renderer console (error level, oldest first) ---',
     consoleSection,
     ...(input.operationHistoryPlanned === true ? ['', '--- auxiliary diagnostics ---',

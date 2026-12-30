@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import {
-  CRASH_REPORTS_RETAINED, crashReportFileName, ERROR_SECTION_MAX_CHARS, pruneCrashReports, renderCrashReport, RendererConsoleTail,
+  CRASH_REPORTS_RETAINED, crashReportFileName, ERROR_SECTION_MAX_CHARS, previousCrashReports, pruneCrashReports, renderCrashReport, RendererConsoleTail,
   writeCrashReport,
   type CrashReportInput,
 } from '../src/crash-report.ts'
@@ -114,4 +114,57 @@ it('keeps the newest renderer console lines within the byte cap, never cutting a
   expect(tail.snapshot()).toEqual(['b'.repeat(8), 'c'.repeat(8)])
   tail.push('d'.repeat(40))
   expect(tail.snapshot()).toEqual(['d'.repeat(40)])
+})
+
+it('renders the captured diagnostics between the Host diagnostic and the renderer console', () => {
+  const text = renderCrashReport(input({
+    source: 'renderer',
+    error: new Error('Desktop renderer exited: crashed'),
+    hostDiagnostic: 'host exploded',
+    diagnostics: {
+      rendererExit: { reason: 'crashed', exitCode: 3221225477 },
+      graphics: { hardwareAcceleration: true, featureStatus: { gpu_compositing: 'enabled' }, devices: [], switches: [{ name: 'disable-gpu', value: '' }] },
+      processes: [], childProcessExits: [], previousReports: ['crash-2026-12-30T15-06-19-867Z-renderer.log'],
+    },
+  }))
+  const section = text.slice(text.indexOf('--- diagnostics ---'), text.indexOf('--- renderer console'))
+  expect(section).toContain('renderer exit: crashed (exit code 3221225477 / 0xC0000005 STATUS_ACCESS_VIOLATION)')
+  expect(section).toContain('graphics switches: --disable-gpu')
+  expect(section).toContain('gpu features: gpu_compositing=enabled')
+  expect(section).toContain('  crash-2026-12-30T15-06-19-867Z-renderer.log')
+  expect(text.indexOf('--- host diagnostic')).toBeLessThan(text.indexOf('--- diagnostics ---'))
+  expect(text.indexOf('--- diagnostics ---')).toBeLessThan(text.indexOf('--- renderer console'))
+})
+
+it('omits the diagnostics section when no diagnostics were captured', () => {
+  expect(renderCrashReport(input())).not.toContain('--- diagnostics ---')
+})
+
+it('lists earlier crash reports from the logs directory, newest first, and skips the report being written and later ones', async () => {
+  const root = await scratch()
+  const times = ['2026-09-22T09:00:00.000Z', '2026-09-22T10:29:59.999Z', '2026-09-22T10:30:00.123Z', '2026-09-22T10:30:01.000Z']
+  for (const time of times) await writeFile(join(root, crashReportFileName(new Date(time), 'renderer')), '')
+  await writeFile(join(root, 'crash-notes.log'), '')
+  await writeFile(join(root, 'update-journal.jsonl'), '')
+  expect(await previousCrashReports(root, new Date('2026-09-22T10:30:00.123Z'))).toEqual([
+    crashReportFileName(new Date('2026-09-22T10:29:59.999Z'), 'renderer'),
+    crashReportFileName(new Date('2026-09-22T09:00:00.000Z'), 'renderer'),
+  ])
+})
+
+it('caps the number of earlier crash reports listed', async () => {
+  const root = await scratch()
+  for (let index = 0; index < 8; index += 1) {
+    await writeFile(join(root, crashReportFileName(new Date(Date.UTC(2026, 11, 30, 15, 0, index)), 'main')), '')
+  }
+  const names = await previousCrashReports(root, new Date(Date.UTC(2026, 11, 30, 16, 0, 0)), 3)
+  expect(names).toEqual([
+    crashReportFileName(new Date(Date.UTC(2026, 11, 30, 15, 0, 7)), 'main'),
+    crashReportFileName(new Date(Date.UTC(2026, 11, 30, 15, 0, 6)), 'main'),
+    crashReportFileName(new Date(Date.UTC(2026, 11, 30, 15, 0, 5)), 'main'),
+  ])
+})
+
+it('treats a missing logs directory as no earlier crash reports', async () => {
+  expect(await previousCrashReports(join(await scratch(), 'absent'), new Date())).toEqual([])
 })
